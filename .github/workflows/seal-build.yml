@@ -1,0 +1,149 @@
+name: seal-build
+
+on:
+  workflow_dispatch:
+    inputs:
+      test-filter:
+        description: "Space-separated top-level test names to run instead of the full suite (empty = full suite)"
+        required: false
+        default: ""
+
+env:
+  GOTOOLCHAIN: auto
+  # Default proxy.golang.org: the Seal time-machine proxy does not resolve
+  # from GitHub-hosted runners, and every dependency is pinned by go.sum.
+  MODULE_PATH: golang.org/x/text
+  MODULE_VERSION: v0.23.0
+
+jobs:
+  build-test:
+    name: build-test (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version: "1.23"
+          cache: true
+          cache-dependency-path: go.sum
+
+      - name: Go version
+        run: go version && go env GOOS GOARCH GOVERSION
+
+      # Module zip, produced FIRST from a clean copy of the tree with this
+      # workflow removed (upstream ships no .github/), using Go's own
+      # golang.org/x/mod/zip.CreateFromDir so the file set matches the proxy.
+      - name: Create module zip
+        if: matrix.os == 'ubuntu-latest'
+        shell: bash
+        run: |
+          set -euo pipefail
+          SRC="$RUNNER_TEMP/modsrc"
+          HELPER="$RUNNER_TEMP/zipper"
+          mkdir -p "$SRC" "$HELPER"
+          tar --exclude=.git -cf - . | tar -xf - -C "$SRC"
+          rm -f "$SRC/.github/workflows/seal-build.yml"
+          find "$SRC/.github" -depth -type d -empty -delete
+          cat > "$HELPER/main.go" <<'EOF'
+          package main
+
+          import (
+          	"log"
+          	"os"
+
+          	"golang.org/x/mod/module"
+          	"golang.org/x/mod/zip"
+          )
+
+          func main() {
+          	if len(os.Args) != 5 {
+          		log.Fatal("usage: zipper <module-path> <version> <source-dir> <output-zip>")
+          	}
+          	m := module.Version{Path: os.Args[1], Version: os.Args[2]}
+          	f, err := os.Create(os.Args[4])
+          	if err != nil {
+          		log.Fatal(err)
+          	}
+          	defer f.Close()
+          	if err := zip.CreateFromDir(f, m, os.Args[3]); err != nil {
+          		log.Fatal(err)
+          	}
+          	log.Printf("created module zip: %s", os.Args[4])
+          }
+          EOF
+          OUT="$RUNNER_TEMP/build_output"
+          mkdir -p "$OUT"
+          (cd "$HELPER" && go mod init example.com/zipper && go get golang.org/x/mod@v0.17.0 && go run . "$MODULE_PATH" "$MODULE_VERSION" "$SRC" "$OUT/$MODULE_VERSION.zip")
+          mkdir -p build_output_seal
+          mv "$OUT/$MODULE_VERSION.zip" build_output_seal/
+          unzip -l "build_output_seal/$MODULE_VERSION.zip" | tail -n 3
+
+      - name: Upload module zip
+        if: matrix.os == 'ubuntu-latest'
+        uses: actions/upload-artifact@v4
+        with:
+          name: module-zip
+          path: build_output_seal/v0.23.0.zip
+          if-no-files-found: error
+
+      - name: Build
+        run: go build ./...
+
+      - name: Test (upstream README command `go test ./...`)
+        shell: bash
+        env:
+          TEST_FILTER: ${{ inputs.test-filter }}
+        run: |
+          set -eo pipefail
+          LOG="$RUNNER_TEMP/test.log"
+          LONG_LOG="$RUNNER_TEMP/test-long.log"
+          RUN_ARGS=()
+          if [ -n "$TEST_FILTER" ]; then
+            RUN_ARGS=(-run "^($(echo "$TEST_FILTER" | tr ' ' '|'))$")
+          fi
+          # 1. The upstream suite, as the README states it.
+          go test -v "${RUN_ARGS[@]}" ./... 2>&1 | tee "$LOG"
+          # 2. Upstream's opt-in -long mode (internal/testtext.SkipIfNotLong and
+          #    collate's -long flag) for every package that has one: it fetches
+          #    the Unicode UCD/CLDR test data from unicode.org and runs the
+          #    conformance tests the default run skips.
+          #    Packages must precede -long: go test passes everything after the
+          #    first unknown flag to the test binary.
+          LONG_PKGS="./collate/ ./currency/ ./date/ ./internal/export/idna/ ./internal/export/unicode/ ./internal/number/ ./unicode/bidi/ ./unicode/norm/ ./unicode/runenames/ ./width/ ./secure/precis/"
+          go test -v "${RUN_ARGS[@]}" $LONG_PKGS -args -long 2>&1 | tee "$LONG_LOG"
+          if [ -n "$TEST_FILTER" ]; then
+            for t in $TEST_FILTER; do
+              cat "$LOG" "$LONG_LOG" | grep -qE "^=== RUN[[:space:]]+${t}(/|$)" || { echo "selected test $t did not run"; exit 1; }
+            done
+          fi
+          # Go streams a test's t.Skip message BEFORE its "--- SKIP" line, so
+          # remember the last "file.go:N:" message seen since the last === line.
+          skips() {
+            awk '
+              /^=== (RUN|CONT|PAUSE|NAME)/ {msg=""; next}
+              /^[[:space:]]*--- SKIP:/ {if (msg=="") msg="(no message: t.SkipNow)"; print "SKIP " $3 ": " msg; msg=""; next}
+              /^[[:space:]]*--- / {msg=""; next}
+              /^[[:space:]]+[A-Za-z0-9_]+\.go:[0-9]+:/ {m=$0; sub(/^[[:space:]]+/, "", m); msg=m; next}
+            ' "$1"
+          }
+          counts() {
+            awk -v label="$2" '/^[[:space:]]*--- PASS/{p++} /^[[:space:]]*--- FAIL/{f++} /^[[:space:]]*--- SKIP/{s++} $1=="ok"{ok++} $1=="FAIL"&&NF>1{pf++} END{printf "%s: %d passed, %d failed, %d skipped (tests+subtests); packages: %d ok, %d failed\n", label, p, f, s, ok, pf}' "$1"
+          }
+          echo "================ SKIPPED TESTS: go test ./... (name: reason) ================"
+          skips "$LOG"
+          echo "NOTE TestSelect/* skips: feature/plural/message_test.go chkError calls t.SkipNow() after asserting the expected error, ending that error case early."
+          echo "NOTE language/display TestLinking: testtext.CodeSize runs 'go build' in a temp dir with no go.mod, which fails in module mode; forced to run in GOPATH mode its 1.5MB binary-size-delta assertion is stale (measured ~20KB), so upstream's own skip stands."
+          echo "NOTE flag.go:20 / reg_test.go:55 skips are upstream's opt-in -long data-download tests; every package that has them reruns in the -long pass below."
+          echo "================ SKIPPED TESTS: go test -long (data-download packages) (name: reason) ================"
+          skips "$LONG_LOG"
+          echo "================ RESULTS ================"
+          counts "$LOG" "go test ./..."
+          counts "$LONG_LOG" "go test -long (data-download packages)"
+          cat "$LOG" "$LONG_LOG" > "$RUNNER_TEMP/all.log"
+          counts "$RUNNER_TEMP/all.log" "TEST SUMMARY (both passes)"
